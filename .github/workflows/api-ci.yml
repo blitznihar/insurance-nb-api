@@ -1,0 +1,321 @@
+name: API CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'pyproject.toml'
+      - 'Dockerfile'
+  pull_request:
+    branches: [main, develop]
+
+env:
+  REGISTRY: insurancenbacr.azurecr.io
+  IMAGE_NAME: insurance-nb-api
+  PYTHON_VERSION: '3.12'
+
+jobs:
+  # ========== LINT & TYPE CHECK ==========
+  lint:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+      
+      - name: Install dependencies
+        run: |
+          uv venv
+          uv sync
+      
+      - name: Run ruff (lint)
+        run: uv run ruff check src/ tests/
+      
+      - name: Run ruff (format check)
+        run: uv run ruff format --check src/ tests/
+      
+      - name: Run mypy (type check)
+        run: uv run mypy src/
+
+  # ========== UNIT TESTS ==========
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:7.0
+        ports:
+          - 27017:27017
+        env:
+          MONGO_INITDB_ROOT_USERNAME: admin
+          MONGO_INITDB_ROOT_PASSWORD: password
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+      
+      - name: Install dependencies
+        run: uv sync
+      
+      - name: Run pytest
+        env:
+          MONGO_URI: mongodb://admin:password@localhost:27017
+          FOUNDRY_PROJECT_CONNECTION_STRING: ${{ secrets.FOUNDRY_CONNECTION_STRING_DEV }}
+          FOUNDRY_AGENT_ID: test_agent
+          ENCRYPTION_KEY: test_key_32_bytes_long_enough!!
+        run: |
+          uv run pytest tests/ \
+            --cov=src \
+            --cov-report=xml \
+            --cov-report=term \
+            -v
+      
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: ./coverage.xml
+          flags: api
+          fail_ci_if_error: true
+
+  # ========== SECURITY SCAN ==========
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Run Trivy vulnerability scanner (filesystem)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+      
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+      
+      - name: Run Bandit (Python security linter)
+        run: |
+          pip install bandit
+          bandit -r src/ -f json -o bandit-report.json || true
+      
+      - name: Upload Bandit results
+        uses: actions/upload-artifact@v3
+        with:
+          name: bandit-report
+          path: bandit-report.json
+
+  # ========== BUILD & PUSH IMAGE ==========
+  build-and-push:
+    name: Build & Push Docker Image
+    needs: [lint, test, security-scan]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+    
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tags }}
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Log in to Azure Container Registry
+        uses: azure/docker-login@v1
+        with:
+          login-server: ${{ env.REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
+      
+      - name: Scan Docker image with Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: 'sarif'
+          output: 'trivy-image-results.sarif'
+      
+      - name: Upload image scan results
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-image-results.sarif'
+
+  # ========== DEPLOY TO STAGING ==========
+  deploy-staging:
+    name: Deploy to Staging
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop'
+    environment:
+      name: staging
+      url: https://ca-insurance-api-staging.azurecontainerapps.io
+    
+    steps:
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS_STAGING }}
+      
+      - name: Update Container App
+        run: |
+          az containerapp update \
+            --name ca-insurance-api-staging \
+            --resource-group rg-insurance-staging \
+            --image ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            --set-env-vars "REVISION_ID=${{ github.sha }}"
+      
+      - name: Wait for deployment
+        run: sleep 60
+      
+      - name: Smoke test
+        run: |
+          HEALTH_URL="https://ca-insurance-api-staging.azurecontainerapps.io/health"
+          RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" $HEALTH_URL)
+          if [ $RESPONSE -ne 200 ]; then
+            echo "Health check failed with status $RESPONSE"
+            exit 1
+          fi
+          echo "✅ Smoke test passed"
+
+  # ========== DEPLOY TO PRODUCTION ==========
+  deploy-production:
+    name: Deploy to Production
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: production
+      url: https://ca-insurance-api-prod.azurecontainerapps.io
+    
+    steps:
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS_PROD }}
+      
+      - name: Create new revision (blue-green)
+        id: deploy
+        run: |
+          # Create new revision with 0% traffic initially
+          NEW_REVISION=$(az containerapp revision copy \
+            --name ca-insurance-api-prod \
+            --resource-group rg-insurance-prod \
+            --image ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            --query name -o tsv)
+          
+          echo "new_revision=$NEW_REVISION" >> $GITHUB_OUTPUT
+          
+          # Shift 10% traffic to new revision (canary)
+          az containerapp ingress traffic set \
+            --name ca-insurance-api-prod \
+            --resource-group rg-insurance-prod \
+            --revision-weight $NEW_REVISION=10 latest=90
+      
+      - name: Monitor canary (10 minutes)
+        run: |
+          echo "Monitoring canary deployment for 10 minutes..."
+          sleep 600
+      
+      - name: Check error rate
+        id: check_errors
+        run: |
+          # Query Application Insights for error rate
+          ERROR_RATE=$(az monitor app-insights metrics show \
+            --app appi-insurance-prod \
+            --resource-group rg-insurance-prod \
+            --metric requests/failed \
+            --interval PT1M \
+            --aggregation count \
+            --query "value.timeseries[0].data[-10:] | [?timestamp > '${{ steps.deploy.outputs.start_time }}'] | [0].total" \
+            -o tsv || echo "0")
+          
+          echo "Error rate: $ERROR_RATE"
+          
+          if [ $(echo "$ERROR_RATE > 5" | bc) -eq 1 ]; then
+            echo "❌ Error rate too high: $ERROR_RATE"
+            echo "error_threshold_exceeded=true" >> $GITHUB_OUTPUT
+          else
+            echo "✅ Error rate acceptable: $ERROR_RATE"
+            echo "error_threshold_exceeded=false" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Full cutover or rollback
+        run: |
+          if [ "${{ steps.check_errors.outputs.error_threshold_exceeded }}" == "true" ]; then
+            echo "🔄 Rolling back due to high error rate"
+            az containerapp revision deactivate \
+              --name ca-insurance-api-prod \
+              --resource-group rg-insurance-prod \
+              --revision ${{ steps.deploy.outputs.new_revision }}
+            
+            az containerapp ingress traffic set \
+              --name ca-insurance-api-prod \
+              --resource-group rg-insurance-prod \
+              --revision-weight latest=100
+            
+            exit 1
+          else
+            echo "✅ Canary successful, performing full cutover"
+            az containerapp ingress traffic set \
+              --name ca-insurance-api-prod \
+              --resource-group rg-insurance-prod \
+              --revision-weight ${{ steps.deploy.outputs.new_revision }}=100
+          fi
+      
+      - name: Notify Slack
+        if: always()
+        uses: slackapi/slack-github-action@v1.24.0
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          payload: |
+            {
+              "text": "${{ job.status == 'success' && '✅' || '❌' }} Production Deployment",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*API Production Deployment*\nStatus: ${{ job.status }}\nCommit: ${{ github.sha }}\nActor: ${{ github.actor }}"
+                  }
+                }
+              ]
+            }
